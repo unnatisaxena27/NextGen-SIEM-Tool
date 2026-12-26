@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>NextGen SIEM</title>
+<meta name="claude:search" content="A browser-based SIEM starter. Paste logs and threat IPs, and four rule-based agents raise alerts, learn normal users and group incidents. Dark teal security dashboard.">
+<style>
+:root{box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);--bg:#f3f7f8;--fg:#10232e;--line:#c5d5da;--box:#fff;--acc:#08705f;color-scheme:light}
+@media(prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#10232e;--fg:#e8eef0;--line:#2b4654;--box:#172f3c;--acc:#7fd4c1;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#10232e;--fg:#e8eef0;--line:#2b4654;--box:#172f3c;--acc:#7fd4c1;color-scheme:dark}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+body{margin:0;padding:16px;background:var(--bg);color:var(--fg);font:15px system-ui,sans-serif}
+textarea{box-sizing:border-box;width:100%;background:var(--box);color:var(--fg);border:1px solid var(--line);padding:8px;font:13px monospace}
+button{background:var(--box);color:var(--acc);border:1px solid var(--acc);border-radius:4px;padding:6px 12px;margin:4px 4px 4px 0;cursor:pointer}
+h2{font-size:17px;margin:24px 0 8px}div.t{overflow-x:auto}table{width:100%;border-collapse:collapse}
+td,th{text-align:left;padding:6px;border-bottom:1px solid var(--line);vertical-align:top}
+</style></head><body>
+<h1>NextGen SIEM</h1>
+<p id="stats"></p>
+<label for="logs">Logs, one event per line: host user source-IP message (use - if unknown)</label>
+<textarea id="logs" rows="6"></textarea>
+<button id="run">Analyze logs</button><button id="demo">Load sample attack</button><button id="reset">Clear all data</button>
+<p><label for="ioc">Known bad IPs (paste from your threat feed)</label><textarea id="ioc" rows="2"></textarea></p>
+<h2>Incidents</h2><div class="t"><table id="inc"></table></div>
+<h2>Open alerts</h2><div class="t"><table id="al"></table></div>
+<script>
+const RULES=[
+["Failed login",/failed password|authentication failure|\b4625\b/i,"T1110",20],
+["Encoded PowerShell",/powershell.*\s-(e|enc|encodedcommand)\s/i,"T1059.001",75],
+["Credential dumping",/mimikatz|sekurlsa|lsass.*dump/i,"T1003",90],
+["Shadow copy deletion",/vssadmin.*delete shadows|shadowcopy delete/i,"T1490",95],
+["Log clearing",/wevtutil\s+cl\b|\b1102\b|history -c/i,"T1070",70],
+["Web attack",/union\s+select|\.\.\/\.\.\/|<script>|\$\{jndi:/i,"T1190",65],
+["New admin user",/\b4732\b|net user .* \/add|useradd /i,"T1136",55]];
+const fresh=()=>({events:0,alerts:[],seen:{},fails:{},weight:{},ioc:""});
+let S=fresh();
+try{S=Object.assign(S,JSON.parse(localStorage.getItem("siem")||"{}"))}catch(e){}
+const save=()=>{try{localStorage.setItem("siem",JSON.stringify(S))}catch(e){}};
+const $=id=>document.getElementById(id);
+
+function alertOn(rule,mitre,score,entity,msg){
+  if(S.alerts.some(a=>a.open&&a.rule===rule&&a.entity===entity))return;
+  score=Math.min(100,Math.round(score*(S.weight[rule]||1)));
+  S.alerts.push({rule,mitre,score,entity,msg:msg.slice(0,200),open:true});
+}
+// Agent 1: intel
+const intel=()=>new Set(S.ioc.split(/[\s,]+/).filter(Boolean));
+// Agent 2: detection
+function detect(host,ip,msg,bad){
+  const who=ip||host;
+  for(const [name,rx,mitre,score] of RULES){
+    if(!rx.test(msg))continue;
+    if(name==="Failed login"){
+      const k=host+"|"+who;S.fails[k]=(S.fails[k]||0)+1;
+      if(S.fails[k]>=5)alertOn("Brute force",mitre,70,who,msg);
+    }else alertOn(name,mitre,score,who,msg);
+  }
+  if(ip&&bad.has(ip))alertOn("Known bad IP","T1071",80,ip,msg);
+}
+// Agent 3: learning
+function learn(host,user,ip,msg){
+  for(const [kind,v] of [["user",user],["source",ip]]){
+    const k=kind+":"+host+":"+v;
+    if(!v||S.seen[k])continue;
+    S.seen[k]=1;
+    if(S.events>200)alertOn("First-seen "+kind+" on host","T1078",40,v,msg);
+  }
+}
+// Agent 4: response
+function incidents(){
+  const g={};
+  S.alerts.filter(a=>a.open).forEach(a=>(g[a.entity]=g[a.entity]||[]).push(a));
+  return Object.entries(g).map(([e,l])=>{
+    const score=Math.min(100,Math.max(...l.map(a=>a.score))+5*(l.length-1));
+    const isIp=/^(\d{1,3}\.){3}\d{1,3}$/.test(e);
+    const act=score<70?"Review the events":isIp?"Block this IP at the firewall":"Isolate the host and reset passwords";
+    return[e,score,l.map(a=>a.rule).join(", "),act];
+  }).sort((a,b)=>b[1]-a[1]);
+}
+function table(el,head,rows){
+  el.textContent="";
+  const add=(cells,tag)=>{const tr=el.insertRow();cells.forEach(c=>{const td=document.createElement(tag);td.append(c);tr.append(td)})};
+  add(head,"th");rows.forEach(r=>add(r,"td"));
+  if(!rows.length)add(["Nothing yet. Load the sample attack or paste logs."],"td");
+}
+function verdict(a,good){
+  a.open=false;
+  S.weight[a.rule]=Math.max(.3,Math.min(1.5,(S.weight[a.rule]||1)*(good?1.1:.85)));
+  save();draw();
+}
+function draw(){
+  $("stats").textContent=S.events+" events analyzed, "+intel().size+" bad IPs loaded";
+  table($("inc"),["Entity","Risk","Signals","Recommended action"],incidents());
+  table($("al"),["Score","Rule","MITRE","Entity","Evidence","Your verdict"],
+    S.alerts.filter(a=>a.open).sort((a,b)=>b.score-a.score).map(a=>{
+      const box=document.createElement("span");
+      for(const [t,good] of [["Confirm",true],["False alarm",false]]){
+        const b=document.createElement("button");b.textContent=t;b.onclick=()=>verdict(a,good);box.append(b);
+      }
+      return[a.score,a.rule,a.mitre,a.entity,a.msg,box];
+    }));
+}
+$("run").onclick=()=>{
+  S.ioc=$("ioc").value;const bad=intel();S.fails={};
+  for(const line of $("logs").value.split("\n")){
+    if(!line.trim())continue;
+    let [host,user,ip,...rest]=line.trim().split(/\s+/);
+    user=user==="-"?"":user||"";ip=ip==="-"?"":ip||"";
+    const msg=rest.join(" ")||line;
+    S.events++;detect(host,ip,msg,bad);learn(host,user,ip,msg);
+  }
+  $("logs").value="";save();draw();
+};
+$("demo").onclick=()=>{
+  $("logs").value="web01 root 203.0.113.7 Failed password for root\n".repeat(5)+
+  "pc07 ravi - powershell.exe -nop -enc SQBFAFgA\npc07 ravi - vssadmin delete shadows /all /quiet";
+};
+$("reset").onclick=()=>{S=fresh();$("ioc").value="";save();draw()};
+$("ioc").value=S.ioc;draw();
+</script></body></html>
